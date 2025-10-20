@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Midnight Hollow — Pixel Horror</title>
+  <style>
+    /* Pixel-perfect, minimal UI styles */
+    html,body{height:100%;margin:0;background:#000;color:#eee;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,monospace}
+    #gameCanvas{display:block;margin:0 auto;background:#0b0b0b;image-rendering:pixelated;width:min(960px,98vw);height:auto;box-shadow:0 8px 30px rgba(0,0,0,0.8)}
+    .overlay{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none}
+    .panel{pointer-events:auto;background:rgba(6,6,6,0.9);border:2px solid #333;padding:20px;border-radius:6px;max-width:900px}
+    h1{margin:0 0 6px 0;font-size:24px}
+    p{margin:6px 0}
+    .btn{display:inline-block;padding:10px 14px;margin:8px;border-radius:6px;background:#171717;border:1px solid #444;cursor:pointer}
+    .small{font-size:13px;color:#bbb}
+    .credits{font-size:12px;color:#777;margin-top:10px}
+    /* pixel font look */
+    .mono{font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace}
+  </style>
+</head>
+<body>
+  <canvas id="gameCanvas" width="320" height="180"></canvas>
+
+  <div id="ui" class="overlay">
+    <div id="titleScreen" class="panel">
+      <h1>Midnight Hollow</h1>
+      <p class="small">A short pixel-horror adventure — wander the abandoned village, uncover its secret, survive the night.</p>
+      <div style="display:flex;gap:8px;margin-top:12px">
+        <button id="startBtn" class="btn">Start Game</button>
+        <button id="continueBtn" class="btn">Continue</button>
+        <button id="creditsBtn" class="btn">Credits</button>
+      </div>
+      <div class="credits">WASD / Arrow keys to move — Enter to interact — Esc to pause</div>
+    </div>
+
+    <div id="storyScreen" class="panel" style="display:none">
+      <h1>Story</h1>
+      <p>Long ago, the hamlet of Hollowside celebrated a harvest that never ended. One autumn night the villagers vanished, leaving only whispers and a lingering fog.</p>
+      <p>You are Rowan — drawn to Midnight Hollow by a letter in your own handwriting. Explore. Find the lantern. Remember what should not be remembered.</p>
+      <div style="display:flex;gap:8px;margin-top:12px">
+        <button id="storyNext" class="btn">Begin</button>
+        <button id="storyBack" class="btn">Back</button>
+      </div>
+    </div>
+
+    <div id="pauseScreen" class="panel" style="display:none">
+      <h1>Paused</h1>
+      <p class="small">Game is paused. Press Esc to resume.</p>
+      <div style="display:flex;gap:8px;margin-top:12px">
+        <button id="resumeBtn" class="btn">Resume</button>
+        <button id="restartBtn" class="btn">Restart</button>
+      </div>
+    </div>
+
+    <div id="creditsScreen" class="panel" style="display:none">
+      <h1>Credits</h1>
+      <p class="small">Design + Code: PixelSpook (you can change this)</p>
+      <p class="small">This is a single-file game meant to be uploaded to GitHub as index.html — open it in a browser to play.</p>
+      <div style="display:flex;gap:8px;margin-top:12px">
+        <button id="creditsBack" class="btn">Back</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    /* ------------------------------------------------------------
+       MIDNIGHT HOLLOW - Single-file HTML5 Pixel Horror
+       - Virtual low-res canvas (320x180) scaled up for pixel look
+       - Title screen, story, pause, save/continue using localStorage
+       - Simple tilemap, light/fog masking, enemies, interactions
+       - No external assets required; all sprites are drawn procedurally
+       ------------------------------------------------------------*/
+
+    // Constants and small utility helpers
+    const CANVAS = document.getElementById('gameCanvas');
+    const ctx = CANVAS.getContext('2d');
+    const WIDTH = CANVAS.width; const HEIGHT = CANVAS.height;
+
+    // UI panels
+    const ui = { title: document.getElementById('titleScreen'), story: document.getElementById('storyScreen'), pause: document.getElementById('pauseScreen'), credits: document.getElementById('creditsScreen') };
+
+    // Game state
+    let state = 'title'; // title, story, playing, paused, gameover
+    let keys = {};
+    let lastTime = 0;
+    let dt = 0;
+
+    // Player
+    const player = { x: 8, y: 8, speed: 2.0, w:8, h:8, dir:0, holding: null, hp: 3 };
+
+    // Tilemap: a simple, somewhat large map that contains rooms and streets
+    const MAP_W = 80, MAP_H = 45; // low resolution 8x8 tiles -> world is bigger than viewport
+    const TILE = 8;
+    let camera = { x:0,y:0,w:Math.floor(WIDTH/TILE), h:Math.floor(HEIGHT/TILE) };
+
+    // Basic tiles: 0-floor,1-wall,2-tree,3-door,4-water
+    let map = new Array(MAP_W*MAP_H).fill(0);
+
+    // Entities
+    let ghosts = [];
+    let items = [];
+
+    // Lighting / fog
+    let lantern = { on:false, radius:6 };
+
+    // Sound: tiny beeps using WebAudio
+    const audioCtx = window.AudioContext ? new window.AudioContext() : null;
+    function beep(freq=440, time=0.06, vol=0.08){ if(!audioCtx) return; const o = audioCtx.createOscillator(); const g = audioCtx.createGain(); o.connect(g); g.connect(audioCtx.destination); g.gain.value = vol; o.frequency.value = freq; o.type = 'sine'; o.start(); o.stop(audioCtx.currentTime + time); }
+
+    /* ---------------- map generation ---------------- */
+    function carveRoom(x,y,w,h){ for(let yy=y;yy<y+h;yy++) for(let xx=x;xx<x+w;xx++) if(xx>0 && yy>0 && xx<MAP_W-1 && yy<MAP_H-1) map[yy*MAP_W+xx]=0; }
+    function surroundWalls(){ for(let y=0;y<MAP_H;y++){ for(let x=0;x<MAP_W;x++){ if(map[y*MAP_W+x]===0){ // check neighbors
+            if(x===0||y===0||x===MAP_W-1||y===MAP_H-1) map[y*MAP_W+x]=1;
+          }
+        }
+      }
+    }
+
+    function generateMap(){
+      // start by filling with trees
+      for(let i=0;i<map.length;i++) map[i]=2;
+      // carve a main village square and some houses
+      carveRoom(6,6,28,18); // main center
+      carveRoom(36,8,16,10);
+      carveRoom(58,10,14,8);
+      carveRoom(10,28,20,12);
+      carveRoom(36,28,28,12);
+      // carve some paths
+      for(let y=12;y<36;y++) map[y*MAP_W+20]=0;
+      for(let x=20;x<58;x++) map[34*MAP_W+x]=0;
+      // add water pond
+      for(let y=16;y<22;y++) for(let x=44;x<52;x++) map[y*MAP_W+x]=4;
+      // add doors
+      map[11*MAP_W+34]=3; map[16*MAP_W+60]=3; map[30*MAP_W+18]=3;
+      surroundWalls();
+
+      // place items: lantern, journal pages, keys
+      items = [];
+      pushItem(12,10,'lantern');
+      pushItem(40,14,'journal');
+      pushItem(62,12,'key');
+
+      // place ghosts
+      ghosts = [];
+      spawnGhost(22,20);
+      spawnGhost(50,18);
+      spawnGhost(44,30);
+    }
+
+    function pushItem(tx,ty,type){ items.push({tx,ty,type,seen:false}); }
+
+    function spawnGhost(tx,ty){ ghosts.push({tx,ty, x:tx+0.5, y:ty+0.5, vx:0, vy:0, state:'idle', chill:0, anger:0}); }
+
+    /* ---------------- input ---------------- */
+    window.addEventListener('keydown',e=>{ keys[e.key.toLowerCase()]=true; if(e.key==='Escape'){ if(state==='playing') togglePause(); else if(state==='paused') togglePause(); } });
+    window.addEventListener('keyup',e=>{ keys[e.key.toLowerCase()]=false; });
+
+    // UI Hooks
+    document.getElementById('startBtn').addEventListener('click',()=>{ startNewGame(); });
+    document.getElementById('continueBtn').addEventListener('click',()=>{ loadGame(); });
+    document.getElementById('creditsBtn').addEventListener('click',()=>{ showUI('credits'); });
+    document.getElementById('creditsBack').addEventListener('click',()=>{ showUI('title'); });
+    document.getElementById('storyNext').addEventListener('click',()=>{ hideAllUI(); state='playing'; lastTime = performance.now(); loop(lastTime); });
+    document.getElementById('storyBack').addEventListener('click',()=>{ showUI('title'); });
+    document.getElementById('resumeBtn').addEventListener('click',()=>{ togglePause(); });
+    document.getElementById('restartBtn').addEventListener('click',()=>{ startNewGame(); });
+
+    function showUI(which){ for(let k in ui) ui[k].style.display='none'; if(which==='title') ui.title.style.display='block'; if(which==='story') ui.story.style.display='block'; if(which==='pause') ui.pause.style.display='block'; if(which==='credits') ui.credits.style.display='block'; }
+    function hideAllUI(){ for(let k in ui) ui[k].style.display='none'; }
+
+    function togglePause(){ if(state==='playing'){ state='paused'; showUI('pause'); } else if(state==='paused'){ state='playing'; hideAllUI(); lastTime = performance.now(); loop(lastTime); } }
+
+    /* ---------------- persistence ---------------- */
+    function saveGame(){ const save = {player,lantern,items,ghosts,map}; localStorage.setItem('midnighthollow_save', JSON.stringify(save)); }
+    function loadGame(){ try{ const s = JSON.parse(localStorage.getItem('midnighthollow_save')); if(s){ Object.assign(player,s.player); lantern = s.lantern; items = s.items; ghosts = s.ghosts; map = s.map; state='playing'; hideAllUI(); lastTime = performance.now(); loop(lastTime); return; } }catch(e){} // fallthrough to new
+      startNewGame(); }
+
+    /* ---------------- game loop & update ---------------- */
+    function startNewGame(){ // reset
+      player.x = 12; player.y = 12; player.hp = 3; player.holding=null;
+      lantern = { on:false, radius:6 };
+      generateMap();
+      state='story'; hideAllUI(); showUI('story');
+    }
+
+    function loop(time){ if(state!=='playing'){ lastTime=time; return; } dt = Math.min(0.05,(time-lastTime)/1000); lastTime=time; update(dt); render(); requestAnimationFrame(loop); }
+
+    function update(dt){ handleInput(dt); updateGhosts(dt); cameraFollowPlayer(); checkInteractions(); }
+
+    function handleInput(dt){ let moveX=0, moveY=0; if(keys['arrowup']||keys['w']) moveY=-1; if(keys['arrowdown']||keys['s']) moveY=1; if(keys['arrowleft']||keys['a']) moveX=-1; if(keys['arrowright']||keys['d']) moveX=1; if(moveX||moveY){ const speed = player.speed; const nx = player.x + moveX*speed*dt*30/10; const ny = player.y + moveY*speed*dt*30/10; if(!isSolid(Math.floor(nx),Math.floor(player.y))) player.x = nx; if(!isSolid(Math.floor(player.x),Math.floor(ny))) player.y = ny; }
+      // Interaction
+      if(keys['enter']){ keys['enter']=false; interact(); }
+      // Toggle lantern
+      if(keys['l']){ keys['l']=false; lantern.on = !lantern.on; beep(660,0.06,0.04); }
+    }
+
+    function isSolid(tx,ty){ if(tx<0||ty<0||tx>=MAP_W||ty>=MAP_H) return true; const t = map[ty*MAP_W+tx]; return t===1 || t===2 || t===4; }
+
+    function interact(){ const tx = Math.floor(player.x+0.5); const ty = Math.floor(player.y+0.5); // pick up items
+      for(let i=0;i<items.length;i++){ const it = items[i]; if(it.tx===tx && it.ty===ty){ it.seen=true; if(it.type==='lantern'){ lantern.on=true; player.holding='lantern'; beep(880,0.08,0.08); showMessage('You found an old lantern. It flickers to life.'); } else if(it.type==='journal'){ showMessage('A torn journal page. The handwriting is yours.'); } else if(it.type==='key'){ showMessage('A rusted key. It might fit a door.'); } saveGame(); return; } }
+      // toggling doors
+      const around = [{x:tx+1,y:ty},{x:tx-1,y:ty},{x:tx,y:ty+1},{x:tx,y:ty-1}];
+      for(const a of around){ if(a.x>=0 && a.y>=0 && a.x<MAP_W && a.y<MAP_H){ if(map[a.y*MAP_W + a.x]===3){ // door -> open
+            map[a.y*MAP_W + a.x] = 0; showMessage('You opened a door.'); beep(440,0.05,0.04); saveGame(); return; } } }
+    }
+
+    // brief on-screen messages
+    let msgTimer=0, msgText='';
+    function showMessage(txt, time=2200){ msgText=txt; msgTimer=time; }
+
+    /* ---------------- ghosts AI ---------------- */
+    function updateGhosts(dt){ for(const g of ghosts){ // simple wandering + homing when near player
+        const distx = (player.x - g.x), disty = (player.y - g.y); const dist = Math.hypot(distx,disty);
+        if(dist < 5 && lantern.on===false){ // attracted to player in dark
+          g.vx += Math.sign(distx)*dt*0.4; g.vy += Math.sign(disty)*dt*0.4; g.anger += dt*2; }
+        else { // wander slowly
+          if(Math.random()<0.01){ g.vx = (Math.random()-0.5)*0.6; g.vy=(Math.random()-0.5)*0.6; }
+          g.anger = Math.max(0, g.anger - dt);
+        }
+        // move and collide roughly
+        g.x += g.vx*dt*20; g.y += g.vy*dt*20;
+        // keep inside
+        g.x = Math.max(1,Math.min(MAP_W-2,g.x)); g.y = Math.max(1,Math.min(MAP_H-2,g.y));
+        // damage if touching player
+        if(Math.hypot(player.x-g.x, player.y-g.y) < 0.8){ if(lantern.on){ showMessage('The lantern keeps it at bay.'); g.anger=0; } else { player.hp -= 1; beep(220,0.15,0.1); g.anger=5; showMessage('A ghost grazes you.'); saveGame(); if(player.hp<=0) triggerGameOver(); } }
+      } }
+
+    function triggerGameOver(){ state='gameover'; showMessage('You collapse... the fog grows thicker.'); showUI('title'); }
+
+    /* ---------------- rendering ---------------- */
+    function cameraFollowPlayer(){ camera.x = Math.floor(player.x - camera.w/2); camera.y = Math.floor(player.y - camera.h/2); camera.x = Math.max(0, Math.min(MAP_W-camera.w, camera.x)); camera.y = Math.max(0, Math.min(MAP_H-camera.h, camera.y)); }
+
+    function render(){ // clear
+      ctx.fillStyle='#060606'; ctx.fillRect(0,0,WIDTH,HEIGHT);
+      // draw tiles
+      for(let ty=0; ty<camera.h; ty++){ for(let tx=0; tx<camera.w; tx++){ const mx = tx + camera.x, my = ty + camera.y; const t = map[my*MAP_W + mx]; const sx = tx*TILE, sy = ty*TILE;
+            if(t===2){ // tree
+              drawRect(sx,sy,TILE,TILE,'#173217'); // trunk + leaves
+              drawRect(sx+1,sy+1,TILE-2,TILE-2,'#0b480b');
+            } else if(t===1){ drawRect(sx,sy,TILE,TILE,'#333333'); } else if(t===4){ drawRect(sx,sy,TILE,TILE,'#0b1e2b'); drawRect(sx+1,sy+1,TILE-2,TILE-2,'#0e3b55'); }
+            else if(t===3){ drawRect(sx,sy,TILE,TILE,'#5a3b2a'); drawRect(sx+2,sy+2,TILE-4,TILE-4,'#6d4f3d'); }
+            else { drawRect(sx,sy,TILE,TILE,'#1a1a1a'); }
+          }
+        }
+
+      // items
+      for(const it of items){ const ix = (it.tx - camera.x)*TILE, iy = (it.ty - camera.y)*TILE; if(ix< -TILE || iy< -TILE || ix>WIDTH+TILE || iy>HEIGHT+TILE) continue; if(it.type==='lantern'){ drawLanternIcon(ix+1,iy+1); } else if(it.type==='journal'){ drawRect(ix+2,iy+2,4,4,'#e6d4b8'); } else if(it.type==='key'){ drawRect(ix+2,iy+3,4,3,'#bfa04a'); } }
+
+      // ghosts (render faded, with slight animation)
+      for(const g of ghosts){ const gx = (g.x - camera.x)*TILE, gy = (g.y - camera.y)*TILE; const a = 0.35 + 0.15*Math.sin(performance.now()/300 + g.anger); drawGhost(gx,gy,a); }
+
+      // player
+      const px = (player.x - camera.x)*TILE - 4, py = (player.y-camera.y)*TILE - 4; drawPlayer(px,py);
+
+      // light mask
+      drawLightMask();
+
+      // HUD: hp + holding
+      drawHUD();
+
+      // messages
+      if(msgTimer>0){ msgTimer -= 16; ctx.fillStyle='rgba(0,0,0,0.6)'; ctx.fillRect(10,HEIGHT-36,WIDTH-20,28); ctx.fillStyle='#fff'; ctx.font='12px monospace'; ctx.fillText(msgText,16,HEIGHT-16); }
+    }
+
+    function drawRect(x,y,w,h,col){ ctx.fillStyle=col; ctx.fillRect(Math.floor(x)+0.5,Math.floor(y)+0.5,w,h); }
+
+    function drawLanternIcon(x,y){ // small lantern pixel art
+      drawRect(x,y,6,6,'#b86b1d'); drawRect(x+1,y+1,4,4,'#f1d97b'); }
+
+    function drawGhost(x,y,alpha){ ctx.save(); ctx.globalAlpha = alpha; // ghost body
+      ctx.beginPath(); ctx.ellipse(Math.floor(x)+4, Math.floor(y)+4, 6,6,0,0,Math.PI*2); ctx.fillStyle = 'rgba(200,200,220,0.9)'; ctx.fill(); ctx.restore(); }
+
+    function drawPlayer(x,y){ // simple animated walking sprite
+      ctx.fillStyle='#e0c88f'; ctx.fillRect(Math.floor(x),Math.floor(y),8,8); if(player.holding==='lantern'){ // draw light
+          ctx.fillStyle='#ffd88f'; ctx.fillRect(Math.floor(x+5),Math.floor(y+1),2,2); }
+    }
+
+    function drawLightMask(){ // render darkness and a circular light where lantern is
+      // full dark overlay
+      ctx.fillStyle='rgba(0,0,0,0.82)'; ctx.fillRect(0,0,WIDTH,HEIGHT);
+      // if lantern on, cut hole
+      const px = (player.x-camera.x)*TILE + TILE/2, py = (player.y-camera.y)*TILE + TILE/2;
+      const r = lantern.on ? lantern.radius*TILE : TILE*1.2;
+      // create soft gradient
+      const g = ctx.createRadialGradient(px,py, r*0.2, px,py, r);
+      if(lantern.on){ g.addColorStop(0,'rgba(0,0,0,0)'); g.addColorStop(0.6,'rgba(0,0,0,0.6)'); g.addColorStop(1,'rgba(0,0,0,0.82)'); ctx.globalCompositeOperation='destination-out'; ctx.fillStyle=g; ctx.beginPath(); ctx.arc(px,py,r,0,Math.PI*2); ctx.fill(); ctx.globalCompositeOperation='source-over'; }
+      else { // small ambient
+        const g2 = ctx.createRadialGradient(px,py,4,px,py,40); g2.addColorStop(0,'rgba(0,0,0,0)'); g2.addColorStop(1,'rgba(0,0,0,0.82)'); ctx.globalCompositeOperation='destination-out'; ctx.fillStyle=g2; ctx.beginPath(); ctx.arc(px,py,40,0,Math.PI*2); ctx.fill(); ctx.globalCompositeOperation='source-over'; }
+    }
+
+    function drawHUD(){ // HP hearts
+      for(let i=0;i<player.hp;i++){ drawRect(8+i*10,8,8,6,'#c53b3b'); drawRect(8+i*10,14,8,2,'#8f1515'); }
+      ctx.fillStyle='#ddd'; ctx.font='12px monospace'; ctx.fillText('Holding: ' + (player.holding?player.holding:'---'), WIDTH-140,16);
+    }
+
+    /* ---------------- simple message loop ----------------*/
+    setInterval(()=>{ if(msgTimer>0) msgTimer = Math.max(0, msgTimer - 200); },200);
+
+    // ensure automatic start with title
+    showUI('title');
+
+    // small accessibility: touch controls (simple)
+    let touchStart = null;
+    CANVAS.addEventListener('touchstart',e=>{ e.preventDefault(); const t = e.touches[0]; touchStart = {x:t.clientX, y:t.clientY}; });
+    CANVAS.addEventListener('touchmove',e=>{ e.preventDefault(); const t=e.touches[0]; if(!touchStart) return; const dx = t.clientX - touchStart.x; const dy = t.clientY - touchStart.y; if(Math.abs(dx)>30 || Math.abs(dy)>30){ keys['arrowleft']=keys['arrowright']=keys['arrowup']=keys['arrowdown']=false; if(Math.abs(dx)>Math.abs(dy)){ if(dx>0) keys['arrowright']=true; else keys['arrowleft']=true; } else { if(dy>0) keys['arrowdown']=true; else keys['arrowup']=true; } } });
+    CANVAS.addEventListener('touchend',e=>{ keys['arrowleft']=keys['arrowright']=keys['arrowup']=keys['arrowdown']=false; touchStart=null; });
+
+    // keyboard shortcut: save quickly
+    window.addEventListener('keypress',e=>{ if(e.key==='p') saveGame(); });
+
+    /* ---------------- finishing touches: helpful developer helpers ---------------- */
+    // debug map dump (press m) -- prints a simple ascii map to console
+    window.addEventListener('keydown',e=>{ if(e.key==='m'){ let s=''; for(let y=0;y<MAP_H;y++){ for(let x=0;x<MAP_W;x++){ s += (map[y*MAP_W+x]===1?'#':map[y*MAP_W+x]===2?"T":map[y*MAP_W+x]===4?"~":map[y*MAP_W+x]===3?"D":"."); } s+='\n'; } console.log(s); } });
+
+    // Automatically start by pre-generating map
+    generateMap();
+
+    // When page loads, resume if there is a save
+    window.addEventListener('load', ()=>{ if(localStorage.getItem('midnighthollow_save')){ document.getElementById('continueBtn').style.display='inline-block'; } else { document.getElementById('continueBtn').style.display='none'; } });
+
+    // tiny tip: ensure audio resumes after user gesture on some browsers
+    document.addEventListener('click', ()=>{ if(audioCtx && audioCtx.state==='suspended') audioCtx.resume(); },{once:false});
+
+    /* ---------------- end of file: notes ---------------- */
+    /*
+     Instructions to upload to GitHub:
+       1. Save this file as index.html in a folder.
+       2. Create a new repository on GitHub and push the folder (git init, add, commit, remote, push).
+       3. You can enable GitHub Pages on the repo to host it: set branch to main and / (root) and then the site will be available.
+
+     Want more features? I can add: proper audio tracks, real pixel sprites, more puzzles, a map editor, or split into multiple files ready for webpack/build.
+    */
+  </script>
+</body>
+</html>
